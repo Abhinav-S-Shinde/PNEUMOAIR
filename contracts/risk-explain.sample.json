@@ -1,0 +1,25 @@
+{
+    "persona": "Asthma",
+    "rhri_score": 68.4,
+    "risk_band": "High",
+    "advisory": "Limit prolonged outdoor exertion and keep rescue medication accessible.",
+    "disclaimer": "Informational health advisory only; not a medical diagnosis.",
+    "top_drivers": [
+        {
+            "group": "pollutant_lags",
+            "share_pct": 54.0,
+            "direction": "increase"
+        },
+        {
+            "group": "weather",
+            "share_pct": 28.0,
+            "direction": "increase"
+        },
+        {
+            "group": "calendar",
+            "share_pct": 18.0,
+            "direction": "neutral"
+        }
+    ],
+    "explanation_text": "Elevated RHRI is driven mainly by recent PM2.5 and NO2 lags combined with low wind dispersion."
+}

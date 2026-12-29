@@ -1,0 +1,23 @@
+{
+    "city": "Pune",
+    "station": "Revenue Colony-Shivajinagar, Pune",
+    "model_version": "stack-v0.1-baseline",
+    "generated_at": "2026-12-14T13:30:00+05:30",
+    "data_source": "CPCB",
+    "stale_data": false,
+    "horizon_hours": 72,
+    "forecasts": [
+        {
+            "hour_offset": 1,
+            "timestamp": "2026-12-14T14:30:00+05:30",
+            "pollutants": {
+                "pm25": 64.2,
+                "pm10": 118.5,
+                "no2": 32.1,
+                "so2": 11.4,
+                "co": 0.9,
+                "o3": 28.0
+            }
+        }
+    ]
+}

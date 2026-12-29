@@ -1,0 +1,13 @@
+{
+    "station": "Revenue Colony-Shivajinagar, Pune",
+    "persona": "Asthma",
+    "reductions_pct": {
+        "pm25": 25,
+        "pm10": 20,
+        "no2": 15,
+        "so2": 0,
+        "co": 10,
+        "o3": 0
+    },
+    "note": "Statistical input-scaling scenario; not an atmospheric dispersion model."
+}
