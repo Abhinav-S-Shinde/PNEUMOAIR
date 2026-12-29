@@ -1,4 +1,5 @@
 import os
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -11,31 +12,65 @@ from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
-DEFAULT_ARTIFACT_PATH = ROOT_DIR / "ml" / "artifacts" / "baseline_pm25_lgbm.joblib"
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from ml.src.explain import explain_forecast_row
+from ml.src.rhri import compute_rhri
+
+DEFAULT_STACK_PATH = ROOT_DIR / "ml" / "artifacts" / "stack_pm25_v1.joblib"
+DEFAULT_BASELINE_PATH = ROOT_DIR / "ml" / "artifacts" / "baseline_pm25_lgbm.joblib"
 DEFAULT_FEATURES_PATH = ROOT_DIR / "ml" / "data" / "processed" / "pune_hourly_features.parquet"
 
 PERSONAS = ["Asthma", "COPD", "Pediatric", "Geriatric", "Healthy Adult"]
 
 MODEL_BUNDLE: Optional[Dict[str, Any]] = None
+ACTIVE_MODEL: Any = None
+ACTIVE_MODEL_NAME: str = "placeholder"
+ACTIVE_ARTIFACT_PATH: Path = DEFAULT_STACK_PATH
 LATEST_ROW_DF: Optional[pd.DataFrame] = None
-ACTIVE_MODEL_VERSION: str = os.getenv("MODEL_VERSION", "baseline-pm25-lgbm-v0.1")
+ACTIVE_MODEL_VERSION: str = os.getenv("MODEL_VERSION", "stack-pm25-v1-lgbm")
 
 
 def _load_ml_assets() -> None:
-    """Load trained baseline artifact and latest processed feature row into memory."""
-    global MODEL_BUNDLE, LATEST_ROW_DF, ACTIVE_MODEL_VERSION
+    """Load stacking bundle (with baseline fallback) and latest processed feature row."""
+    global MODEL_BUNDLE, ACTIVE_MODEL, ACTIVE_MODEL_NAME, ACTIVE_ARTIFACT_PATH
+    global LATEST_ROW_DF, ACTIVE_MODEL_VERSION
 
-    artifact_path = Path(os.getenv("BASELINE_MODEL_PATH", str(DEFAULT_ARTIFACT_PATH)))
+    stack_path = Path(os.getenv("STACK_MODEL_PATH", str(DEFAULT_STACK_PATH)))
+    baseline_path = Path(os.getenv("BASELINE_MODEL_PATH", str(DEFAULT_BASELINE_PATH)))
     features_path = Path(os.getenv("PROCESSED_FEATURES_PATH", str(DEFAULT_FEATURES_PATH)))
 
-    if artifact_path.exists():
-        MODEL_BUNDLE = joblib.load(artifact_path)
+    if stack_path.exists():
+        MODEL_BUNDLE = joblib.load(stack_path)
+        ACTIVE_ARTIFACT_PATH = stack_path
+        selected = MODEL_BUNDLE.get("selected_model", "lgbm")
+        base_models = MODEL_BUNDLE.get("base_models", {})
+        if selected in base_models:
+            ACTIVE_MODEL = base_models[selected]
+            ACTIVE_MODEL_NAME = selected
+        elif base_models:
+            first_name = next(iter(base_models))
+            ACTIVE_MODEL = base_models[first_name]
+            ACTIVE_MODEL_NAME = first_name
+        else:
+            ACTIVE_MODEL = MODEL_BUNDLE.get("model")
+            ACTIVE_MODEL_NAME = selected
+        ACTIVE_MODEL_VERSION = os.getenv("MODEL_VERSION", f"stack-pm25-v1-{ACTIVE_MODEL_NAME}")
+        print(f"[ML-Service] Loaded stack bundle from {stack_path} (selected={ACTIVE_MODEL_NAME})")
+    elif baseline_path.exists():
+        MODEL_BUNDLE = joblib.load(baseline_path)
+        ACTIVE_ARTIFACT_PATH = baseline_path
+        ACTIVE_MODEL = MODEL_BUNDLE.get("model")
+        ACTIVE_MODEL_NAME = "lgbm_baseline"
         ACTIVE_MODEL_VERSION = os.getenv("MODEL_VERSION", "baseline-pm25-lgbm-v0.1")
-        print(f"[ML-Service] Loaded baseline artifact from {artifact_path}")
+        print(f"[ML-Service] Loaded fallback baseline artifact from {baseline_path}")
     else:
         MODEL_BUNDLE = None
+        ACTIVE_MODEL = None
+        ACTIVE_MODEL_NAME = "placeholder"
         ACTIVE_MODEL_VERSION = "placeholder-no-artifact"
-        print(f"[ML-Service] Warning: artifact not found at {artifact_path}; using fallback.")
+        print(f"[ML-Service] Warning: no model artifact found at {stack_path} or {baseline_path}; using fallback.")
 
     if features_path.exists():
         df = pd.read_parquet(features_path)
@@ -56,8 +91,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="PneumoAir AI - Internal ML Service",
-    version="0.1.0",
-    description="Internal microservice for pollutant forecasts, explanations, and What-If runs.",
+    version="0.2.0",
+    description="Internal microservice for pollutant forecasts, TreeSHAP explanations, RHRI, and What-If runs.",
     lifespan=lifespan,
 )
 
@@ -98,7 +133,6 @@ class WhatIfRequest(BaseModel):
 def _roll_pm25_features(state: Dict[str, float], next_pm25: float) -> None:
     """Shift causal pm2_5 lag features forward by 1 hour for autoregressive rollout."""
     lag_order = [168, 72, 48, 24, 12, 6, 3, 1]
-    prev_val = state.get("pm2_5_lag_1h", next_pm25)
     for idx, lag in enumerate(lag_order):
         key = f"pm2_5_lag_{lag}h"
         if key in state:
@@ -116,15 +150,13 @@ def _roll_pm25_features(state: Dict[str, float], next_pm25: float) -> None:
         state["pm2_5_roll_mean_24h"] = round(
             (state["pm2_5_roll_mean_24h"] * 23.0 + next_pm25) / 24.0, 4
         )
-    _ = prev_val
 
 
 def _predict_pm25_trajectory(horizon_hours: int, base_dt: datetime) -> List[float]:
-    """Generate pm2_5 predictions using the loaded LightGBM baseline or fallback."""
-    if MODEL_BUNDLE is None or LATEST_ROW_DF is None or LATEST_ROW_DF.empty:
+    """Generate pm2_5 predictions using the active estimator or fallback."""
+    if MODEL_BUNDLE is None or ACTIVE_MODEL is None or LATEST_ROW_DF is None or LATEST_ROW_DF.empty:
         return [58.0 for _ in range(horizon_hours)]
 
-    model = MODEL_BUNDLE["model"]
     feature_cols: List[str] = MODEL_BUNDLE["features"]
     row_dict = LATEST_ROW_DF.iloc[0].to_dict()
 
@@ -153,11 +185,31 @@ def _predict_pm25_trajectory(horizon_hours: int, base_dt: datetime) -> List[floa
             state["dow_cos"] = float(np.cos(2 * np.pi * dow / 7.0))
 
         x_input = pd.DataFrame([[state[c] for c in feature_cols]], columns=feature_cols)
-        pred_val = max(0.0, float(model.predict(x_input)[0]))
+        pred_val = max(0.0, float(ACTIVE_MODEL.predict(x_input)[0]))
         preds.append(round(pred_val, 2))
         _roll_pm25_features(state, pred_val)
 
     return preds
+
+
+def _get_latest_pollutants(base_dt: datetime) -> Dict[str, float]:
+    """Return latest pollutant levels (with predicted next-hour pm25) for RHRI/What-If."""
+    base_pm25 = _predict_pm25_trajectory(1, base_dt)[0]
+    latest_row = LATEST_ROW_DF.iloc[0] if (LATEST_ROW_DF is not None and not LATEST_ROW_DF.empty) else None
+
+    def _val(col: str, default: float) -> float:
+        if latest_row is not None and col in latest_row and pd.notna(latest_row[col]):
+            return round(max(0.0, float(latest_row[col])), 2)
+        return default
+
+    return {
+        "pm25": round(base_pm25, 2),
+        "pm10": _val("pm10", 112.0),
+        "no2": _val("nitrogen_dioxide", 29.0),
+        "so2": _val("sulphur_dioxide", 10.5),
+        "co": _val("carbon_monoxide", 450.0),
+        "o3": _val("ozone", 26.0),
+    }
 
 
 @app.get("/health")
@@ -165,7 +217,8 @@ def health() -> dict:
     return {
         "status": "ok",
         "service": "pneumoair-ml-service",
-        "model_loaded": MODEL_BUNDLE is not None,
+        "model_loaded": ACTIVE_MODEL is not None,
+        "selected_model": ACTIVE_MODEL_NAME,
         "features_loaded": LATEST_ROW_DF is not None and not LATEST_ROW_DF.empty,
         "model_version": ACTIVE_MODEL_VERSION,
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -176,13 +229,7 @@ def health() -> dict:
 def generate_forecast(req: ForecastRequest) -> ForecastResponse:
     now = datetime.now(timezone.utc)
     pm25_series = _predict_pm25_trajectory(req.horizon_hours, now)
-
-    latest_row = LATEST_ROW_DF.iloc[0] if (LATEST_ROW_DF is not None and not LATEST_ROW_DF.empty) else None
-    base_pm10 = float(latest_row["pm10"]) if latest_row is not None and "pm10" in latest_row else 112.0
-    base_no2 = float(latest_row["nitrogen_dioxide"]) if latest_row is not None and "nitrogen_dioxide" in latest_row else 29.0
-    base_so2 = float(latest_row["sulphur_dioxide"]) if latest_row is not None and "sulphur_dioxide" in latest_row else 10.5
-    base_co = float(latest_row["carbon_monoxide"]) if latest_row is not None and "carbon_monoxide" in latest_row else 0.8
-    base_o3 = float(latest_row["ozone"]) if latest_row is not None and "ozone" in latest_row else 26.0
+    latest_pollutants = _get_latest_pollutants(now)
 
     points: List[HourlyForecastPoint] = []
     for h in range(1, req.horizon_hours + 1):
@@ -193,11 +240,11 @@ def generate_forecast(req: ForecastRequest) -> ForecastResponse:
                 timestamp=ts,
                 pollutants={
                     "pm25": pm25_series[h - 1],
-                    "pm10": round(base_pm10, 2),
-                    "no2": round(base_no2, 2),
-                    "so2": round(base_so2, 2),
-                    "co": round(base_co, 2),
-                    "o3": round(base_o3, 2),
+                    "pm10": latest_pollutants["pm10"],
+                    "no2": latest_pollutants["no2"],
+                    "so2": latest_pollutants["so2"],
+                    "co": latest_pollutants["co"],
+                    "o3": latest_pollutants["o3"],
                 },
             )
         )
@@ -217,22 +264,46 @@ def generate_forecast(req: ForecastRequest) -> ForecastResponse:
 @app.post("/explain")
 def explain_risk(req: ExplainRequest) -> dict:
     persona = req.persona if req.persona in PERSONAS else "Asthma"
+    now = datetime.now(timezone.utc)
+    latest_pollutants = _get_latest_pollutants(now)
+    rhri_info = compute_rhri(latest_pollutants, persona)
+
+    if LATEST_ROW_DF is not None and not LATEST_ROW_DF.empty:
+        explain_info = explain_forecast_row(
+            LATEST_ROW_DF,
+            persona=persona,
+            station=req.station,
+            artifact_path=ACTIVE_ARTIFACT_PATH,
+        )
+    else:
+        explain_info = {
+            "method": "fallback_no_features",
+            "top_drivers": [
+                {"group": "pollutant_lags", "share_pct": 55.0, "direction": "increase"},
+                {"group": "weather", "share_pct": 30.0, "direction": "increase"},
+                {"group": "calendar", "share_pct": 15.0, "direction": "neutral"},
+            ],
+            "top_features": [],
+            "explanation_text": (
+                f"Fallback explanation for {persona} at {req.station}: "
+                "processed feature row not loaded."
+            ),
+        }
+
     return {
         "station": req.station,
-        "persona": persona,
+        "persona": rhri_info["persona"],
         "model_version": ACTIVE_MODEL_VERSION,
-        "rhri_score": 62.0,
-        "risk_band": "High",
-        "disclaimer": "Informational health advisory only; not a medical diagnosis.",
-        "top_drivers": [
-            {"group": "pollutant_lags", "share_pct": 52.0, "direction": "increase"},
-            {"group": "weather", "share_pct": 30.0, "direction": "increase"},
-            {"group": "calendar", "share_pct": 18.0, "direction": "neutral"},
-        ],
-        "explanation_text": (
-            f"Baseline explanation for {persona} at {req.station}: "
-            "recent pollutant lags and local weather conditions are the primary drivers."
-        ),
+        "method": explain_info.get("method", "treeshap"),
+        "pollutants": latest_pollutants,
+        "rhri_score": rhri_info["rhri_score"],
+        "risk_band": rhri_info["risk_band"],
+        "dominant_pollutant": rhri_info["dominant_pollutant"],
+        "contributions": rhri_info["contributions"],
+        "disclaimer": rhri_info["disclaimer"],
+        "top_drivers": explain_info["top_drivers"],
+        "top_features": explain_info["top_features"],
+        "explanation_text": explain_info["explanation_text"],
     }
 
 
@@ -240,18 +311,31 @@ def explain_risk(req: ExplainRequest) -> dict:
 def run_whatif(req: WhatIfRequest) -> dict:
     persona = req.persona if req.persona in PERSONAS else "Asthma"
     now = datetime.now(timezone.utc)
-    base_pm25 = _predict_pm25_trajectory(1, now)[0]
-    pm25_cut = max(0.0, min(100.0, float(req.reductions_pct.get("pm25", 0.0))))
-    adjusted_pm25 = round(base_pm25 * (1.0 - pm25_cut / 100.0), 2)
+    base_pollutants = _get_latest_pollutants(now)
+    baseline_rhri = compute_rhri(base_pollutants, persona)
+
+    simulated_pollutants: Dict[str, float] = {}
+    for key, val in base_pollutants.items():
+        cut_pct = max(0.0, min(100.0, float(req.reductions_pct.get(key, 0.0))))
+        simulated_pollutants[key] = round(val * (1.0 - cut_pct / 100.0), 2)
+
+    simulated_rhri = compute_rhri(simulated_pollutants, persona)
 
     return {
         "station": req.station,
         "persona": persona,
         "model_version": ACTIVE_MODEL_VERSION,
         "scenario_type": "statistical_input_scaling",
-        "disclaimer": "Statistical counterfactual on model inputs (not an atmospheric dispersion model); informational advisory only.",
-        "baseline_pm25": base_pm25,
-        "simulated_pm25": adjusted_pm25,
-        "baseline_rhri": 62.0,
-        "simulated_rhri": round(max(0.0, 62.0 * (1.0 - (pm25_cut * 0.5) / 100.0)), 1),
+        "disclaimer": (
+            "Statistical counterfactual on model inputs (not an atmospheric dispersion model); "
+            f"{baseline_rhri['disclaimer']}"
+        ),
+        "baseline_pm25": base_pollutants["pm25"],
+        "simulated_pm25": simulated_pollutants["pm25"],
+        "baseline_rhri": baseline_rhri["rhri_score"],
+        "simulated_rhri": simulated_rhri["rhri_score"],
+        "baseline_risk_band": baseline_rhri["risk_band"],
+        "simulated_risk_band": simulated_rhri["risk_band"],
+        "baseline_pollutants": base_pollutants,
+        "simulated_pollutants": simulated_pollutants,
     }

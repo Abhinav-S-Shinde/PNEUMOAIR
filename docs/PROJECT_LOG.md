@@ -13,9 +13,9 @@ PneumoAir AI is a multi-component air-quality forecasting and respiratory health
 | Component | Path | Status | Notes |
 | --- | --- | --- | --- |
 | Contracts / Samples | `contracts/` | Populated | `forecast-response.sample.json`, `risk-explain.sample.json`, `whatif-request.sample.json` |
-| ML Data & Training | `ml/src/` | Partial | `ingest.py`, `preprocess.py`, `train_stack.py`, `evaluate.py` implemented; `rhri.py`, `explain.py` are empty placeholders |
-| ML Datasets & Artifacts | `ml/data/`, `ml/artifacts/` | Baseline ready | Raw + processed Parquet files and baseline LightGBM PM2.5 model saved |
-| ML Inference Service | `ml-service/` | Placeholder API | `app/main.py` (FastAPI) loads with placeholder responses; `app/schemas.py` & `Dockerfile` empty; `requirements.txt` pinned |
+| ML Data & Training | `ml/src/` | Implemented | `ingest.py`, `preprocess.py`, `train_stack.py`, `evaluate.py`, `rhri.py`, `explain.py` implemented |
+| ML Datasets & Artifacts | `ml/data/`, `ml/artifacts/` | Baseline ready | Raw + processed Parquet files, stacking bundle & eval summary saved |
+| ML Inference Service | `ml-service/` | Live (PM2.5) | `app/main.py` wired to `stack_pm25_v1.joblib` (`selected_model=lgbm`), `rhri.py`, and TreeSHAP `explain.py` |
 | Backend Gateway | `server/` | Placeholder | `package.json`, `Dockerfile`, and `src/{routes,models,jobs,middleware}` empty |
 | Frontend Client | `client/` | Placeholder | `package.json`, `Dockerfile`, and `src/{pages,components,services}` empty |
 | Orchestration | `docker-compose.yml` | Placeholder | Empty (`0` bytes) |
@@ -145,6 +145,12 @@ Pinned in [`ml-service/requirements.txt`](../ml-service/requirements.txt) (plus 
      - Enforces honest promotion rule: select strictly on validation RMSE (promoting `stack_constrained` only if it beats the best single model).
      - Saves `ml/artifacts/eval_pm25_summary.json`.
    - **Outcome**: Exited `0`, zero warnings (`6m46s` total). Non-negative weights eliminated collinear blow-up (`{'lgbm': 1.0227, 'xgb': 0.0, 'rf': 0.0}`). Selection rule honestly promoted **`lgbm`** (`val RMSE: 2.9590`, `test RMSE: 2.9264`).
+11. **Wired `ml-service/app/main.py` to live stacking bundle, `rhri.py`, and `explain.py`**
+   - Added repo root to `sys.path` so `from ml.src.explain import explain_forecast_row` and `from ml.src.rhri import compute_rhri` work when run via `uvicorn app.main:app --app-dir ml-service`.
+   - Loads `ml/artifacts/stack_pm25_v1.joblib` at startup (fallback to `baseline_pm25_lgbm.joblib`), selecting the active estimator via `bundle["selected_model"]` (`lgbm`).
+   - `/explain` now computes live RHRI (`rhri_score`, `risk_band`, `dominant_pollutant`, `contributions`, `disclaimer`) and TreeSHAP attributions (`top_drivers`, `top_features`, `method`, `explanation_text`).
+   - `/whatif` now scales all passed pollutant reductions (`0–100%`) and computes live `baseline_rhri` and `simulated_rhri` via `compute_rhri(...)`.
+   - Verified all 4 endpoints (`/health`, `/forecast`, `/explain`, `/whatif`) with zero warnings and exit code `0`.
 
 ---
 

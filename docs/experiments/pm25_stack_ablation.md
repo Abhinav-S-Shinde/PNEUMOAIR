@@ -78,7 +78,7 @@
 - **Key ablation findings:**
   1. Unconstrained `Ridge(alpha=1.0)` (prior v1 run) produced collinear negative weights (`lgbm: +1.9397`, `xgb: -0.8832`, `rf: -0.0146`), degrading test RMSE to `3.2595`. Non-negative regularized `Ridge` eliminated negative weights and improved `stack_constrained` test RMSE to `3.0035`.
   2. Tuning `rf` from `max_features="sqrt"` → `max_features=0.3` reduced RF test MAE from `2.3714` → `1.6257` and RMSE from `4.0742` → `3.1800`.
-  3. On `pm2_5`, the non-negative meta-learner assigned `1.0227` weight solely to `lgbm` (slight upward scale factor from smaller OOF fold sizes), so the honest validation-based promotion rule retains standalone `lgbm`.
+  3. **Why constrained `Ridge` zeroed out `xgb` and `rf` on 1-hour `pm2_5`:** All three tree models rely heavily on the same dominant short-term lag features (led by `pm2_5_lag_1h`, correlation `0.9817`), making their OOF predictions tightly collinear. Because `lgbm` consistently had the lowest OOF/validation error (`val RMSE: 2.9590` vs. `xgb: 3.0590` and `rf: 3.3613`), assigning any positive weight to `xgb` or `rf` only increased squared error once negative weights were disallowed (`positive=True`). The resulting `1.0227` weight on `lgbm` reflects a slight upward scale adjustment because OOF folds trained on fewer rows than the final fit, so the honest validation-based promotion rule retains standalone `lgbm`.
 
 ---
 
